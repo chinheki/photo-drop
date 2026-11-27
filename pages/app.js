@@ -1,11 +1,13 @@
 import { Transfer, MAX_BYTES, MAX_TEXT_BYTES } from './transfer.js';
 import { makeZip } from './zip.js';
 const $ = id => document.getElementById(id);
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const PREFIX = 'chinheki-photodrop-v2-';
 let peer, connection, transfer, generation = 0, timer, wakeLock, code = '', joining = false;
 // peerText: undefined until the peer's hello arrives; false means its page predates text support.
 let textSending = false, peerText, zipping = false;
+let peerDevice = '', offerCount = 0, toastTimer, unseen = 0;
+const baseTitle = document.title;
 const utf8 = new TextEncoder();
 let received = [];
 let receivedBytes = 0;
@@ -36,17 +38,53 @@ async function keepAwake() {
   try { if (!wakeLock && document.visibilityState === 'visible' && transfer?.busy) wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* Unsupported or system denied: foreground guidance remains visible. */ }
 }
 function releaseWake() { wakeLock?.release().catch(() => {}); wakeLock = null; }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { wakeLock = null; keepAwake(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { wakeLock = null; keepAwake(); unseen = 0; document.title = baseTitle; }
+});
+// Make arrivals noticeable when the tab is in the background or the user is looking elsewhere.
+function attention(label) {
+  try { navigator.vibrate?.(200); } catch { /* Vibration is optional. */ }
+  if (document.visibilityState === 'hidden') { unseen++; document.title = `(${unseen}) ${label} · 随心传`; }
+}
+const fromPeer = () => peerDevice ? `来自 ${peerDevice}` : '来自已连接的设备';
+function showOffer(files, bytes) {
+  const list = $('offer-files'); list.replaceChildren();
+  for (const f of files.slice(0, 5)) {
+    // Peer-supplied names are rendered as text only.
+    const item = document.createElement('li');
+    const name = document.createElement('span'); name.textContent = f.name;
+    const meta = document.createElement('small'); meta.textContent = size(f.size);
+    item.append(name, meta); list.append(item);
+  }
+  if (files.length > 5) { const more = document.createElement('li'); more.className = 'more'; more.textContent = `还有 ${files.length - 5} 个文件…`; list.append(more); }
+  $('offer-from').textContent = fromPeer();
+  $('offer-total').textContent = `${files.length} 个文件，共 ${size(bytes)}`;
+  const dialog = $('offer-dialog');
+  // Browsers without <dialog> keep the inline accept card as the only prompt.
+  if (typeof dialog.showModal === 'function' && !dialog.open) { dialog.showModal(); $('offer-accept').focus(); }
+}
+function closeOffer() { if ($('offer-dialog').open) $('offer-dialog').close(); }
+function hideToast() { clearTimeout(toastTimer); $('toast').hidden = true; }
+function toast(title, body, action, ms = 6000) {
+  clearTimeout(toastTimer);
+  $('toast-title').textContent = title; $('toast-text').textContent = body;
+  $('toast-action').hidden = !action;
+  if (action) { $('toast-action').textContent = action.label; $('toast-action').onclick = action.run; }
+  $('toast').hidden = false;
+  $('toast').dataset.ms = String(ms);
+  toastTimer = setTimeout(hideToast, ms);
+}
+function showReceived() { hideToast(); $('received-section').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 function finish(message, error = false) {
-  $('incoming').hidden = true; $('transfer').hidden = true;
+  $('incoming').hidden = true; $('transfer').hidden = true; closeOffer();
   releaseWake(); notice(message, error); buttons();
 }
 function resetConnection() {
   generation++; clearTimeout(timer);
   transfer?.close(); transfer = null;
   connection?.close(); connection = null;
-  peer?.destroy(); peer = null; joining = false; peerText = undefined;
-  releaseWake(); buttons();
+  peer?.destroy(); peer = null; joining = false; peerText = undefined; peerDevice = '';
+  closeOffer(); releaseWake(); buttons();
 }
 function leave() {
   resetConnection();
@@ -93,17 +131,27 @@ function bindConnection(conn, epoch) {
         if (receivedBytes + bytes > MAX_BYTES) { transfer.reject('对方的接收列表空间不足，请先保存并清空列表后重试。'); return; }
         $('incoming-summary').textContent = `${files.length} 个文件，共 ${size(bytes)}。${files.slice(0,3).map(f => f.name).join('、')}${files.length > 3 ? '…' : ''}`;
         $('incoming').hidden = false; buttons(); notice('请确认这是你要接收的文件。'); keepAwake();
+        offerCount = files.length; showOffer(files, bytes); attention('收到文件');
       },
       progress({ direction, text, loaded, total }) {
-        $('incoming').hidden = true; $('transfer').hidden = false;
+        $('incoming').hidden = true; $('transfer').hidden = false; closeOffer();
         $('transfer-title').textContent = direction === 'send' ? '发送中' : '接收中';
         $('progress').value = total ? loaded / total * 100 : 0;
         $('transfer-status').textContent = `${text} · ${size(loaded)} / ${size(total)}`;
         buttons(); keepAwake();
       },
       file: addReceived,
-      text(value) { addText(value); notice('收到一段文字，可在下方“收到的内容”复制。'); },
-      complete(direction) { finish(direction === 'send' ? '发送完成，对方已收到全部文件。' : '接收完成。请在下方保存文件。'); },
+      text(value) {
+        addText(value); notice('收到一段文字，可在下方“收到的内容”复制。'); attention('收到文字');
+        toast(`收到文字 · ${fromPeer()}`, value.length > 140 ? `${value.slice(0, 140)}…` : value, {
+          label: '复制',
+          async run() { if (await copyText(value)) { $('toast-action').textContent = '已复制'; clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 1500); } else showReceived(); }
+        });
+      },
+      complete(direction) {
+        finish(direction === 'send' ? '发送完成，对方已收到全部文件。' : '接收完成。请在下方保存文件。');
+        if (direction === 'receive') { toast('接收完成', `${offerCount} 个文件已收到，可在“收到的内容”里下载或保存。`, { label: '查看', run: showReceived }); attention('接收完成'); }
+      },
       cancelled(reason) { finish(reason, true); }
     });
     // features stays additive so 2.0.x pages still connect and exchange files.
@@ -121,7 +169,8 @@ function bindConnection(conn, epoch) {
         if (m.type === 'room-full') { failure('这组数字已有两台设备，请换一组数字连接。'); return; }
         if (m.type === 'hello') {
           if (m.version !== 2) { failure('两边网页版本不同，请检查更新后重新连接。'); return; }
-          $('connection-status').textContent = `已连接：${String(m.device).slice(0,40)}。可以互相发送。`;
+          peerDevice = String(m.device).slice(0, 40);
+          $('connection-status').textContent = `已连接：${peerDevice}。可以互相发送。`;
           peerText = Array.isArray(m.features) && m.features.includes('text');
           if (!peerText) textStatus('对方网页版本较旧，不能接收文字。请对方点页面底部“检查更新”，刷新后重新连接。', true);
           return;
@@ -329,8 +378,15 @@ $('copy-link').onclick = async () => { try { await navigator.clipboard.writeText
 $('choose-photos').onclick = () => $('photos').click();
 $('choose-files').onclick = () => $('files').click();
 $('photos').onchange = sendFiles; $('files').onchange = sendFiles;
-$('accept').onclick = () => { transfer?.accept(); buttons(); };
-$('reject').onclick = () => { transfer?.reject(); buttons(); };
+$('accept').onclick = $('offer-accept').onclick = () => { closeOffer(); transfer?.accept(); buttons(); };
+$('reject').onclick = $('offer-reject').onclick = () => { closeOffer(); transfer?.reject(); buttons(); };
+// Esc only hides the dialog; the inline card below still lets the user decide.
+$('offer-dialog').addEventListener('cancel', () => notice('对方想发给你文件，请在下方选择“接收”或“拒绝”。'));
+$('toast-close').onclick = hideToast;
+$('toast-text').onclick = showReceived;
+// Hold the toast while the user is reading or about to tap it.
+$('toast').addEventListener('pointerenter', () => clearTimeout(toastTimer));
+$('toast').addEventListener('pointerleave', () => { clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 2500); });
 $('cancel-transfer').onclick = () => transfer?.cancel();
 $('send-text').onclick = sendText;
 $('select-all').onchange = () => { const on = $('select-all').checked; for (const item of receivedFiles()) item.check.checked = on; updateSelection(); };
